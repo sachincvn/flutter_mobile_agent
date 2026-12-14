@@ -11,7 +11,209 @@ All decisions are made by a backend (reference implementation:
 
 How it works, with flowcharts: `docs/ARCHITECTURE.md`. Working on the code: `AGENTS.md`.
 
+## Getting started
+
+From an empty app to talking to it. Three parts work together:
+
+```
+workspace/
+  my_app/                         your Flutter app
+    .claude/skills/voice-drafts/  the skill that writes task drafts (step 4)
+    voice-drafts/                 the drafts: what users can do, page by page
+  muso-copilot-server/            the backend (step 5): Claude, speech, live calls
+```
+
+The backend, `muso-copilot-server`, is a separate project and is **not in this repo**.
+
+### 1. Add the package
+
+```yaml
+# my_app/pubspec.yaml
+dependencies:
+  muso_copilot:
+    git:
+      url: https://github.com/sachincvn/flutter_mobile_agent.git
+      ref: main
+```
+
+Then run `flutter pub get`. The package uses `livekit_client` 2.11.x, `speech_to_text`,
+`flutter_tts` and `dio`.
+
+### 2. Allow the mic and the network
+
+**iOS**: add these keys to `ios/Runner/Info.plist`:
+
+```xml
+<key>NSMicrophoneUsageDescription</key>
+<string>Lets you talk to the assistant.</string>
+<key>NSSpeechRecognitionUsageDescription</key>
+<string>Turns what you say into text for the assistant.</string>
+<!-- Only while the backend runs on your computer over plain http: -->
+<key>NSLocalNetworkUsageDescription</key>
+<string>Connects to the assistant server on your local network.</string>
+<key>NSAppTransportSecurity</key>
+<dict>
+  <key>NSAllowsLocalNetworking</key>
+  <true/>
+</dict>
+```
+
+**Android**: add these to `android/app/src/main/AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.INTERNET"/>
+<uses-permission android:name="android.permission.RECORD_AUDIO"/>
+<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+```
+
+A backend reached over plain `http://` (your computer, during development) also needs
+cleartext allowed for that address in a `network_security_config.xml`. Use HTTPS in
+production.
+
+### 3. Wire it into the app
+
+Keep the setup in one file. The server address and token come from build flags, so
+the copilot is off in any build made without them:
+
+```dart
+// lib/voice_setup.dart
+import 'package:flutter/material.dart';
+import 'package:muso_copilot/muso_copilot.dart';
+
+import 'pages/add_order_page.dart';
+
+void setupVoice(GlobalKey<NavigatorState> navigatorKey) {
+  MusoCopilot.init(
+    serverUrl: const String.fromEnvironment('VOICE_SERVER_URL'),
+    token: const String.fromEnvironment('VOICE_SERVER_TOKEN'),
+    navigatorKey: navigatorKey,
+    routes: {'AddOrderPage': (_) => const AddOrderPage()}, // pages it may open itself
+    tabs: {'OrdersPage': () => homeTabs.select(1)},       // bottom-navigation tabs, if any
+    title: 'Assistant',
+    speechLocale: 'en_IN',
+  );
+}
+```
+
+```dart
+// lib/main.dart
+final navigatorKey = GlobalKey<NavigatorState>();
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  setupVoice(navigatorKey);
+  runApp(MaterialApp(
+    navigatorKey: navigatorKey,
+    navigatorObservers: [MusoCopilot.observer],
+    builder: (context, child) => Stack(children: [
+      child!,
+      if (MusoCopilot.enabled) const CopilotFloater(), // the launcher and panel
+    ]),
+    home: const HomePage(),
+  ));
+}
+```
+
+Your pages need no changes. Page classes are found by name: a name ending in `Page`
+or `Screen` counts as a page (change this with `isPage`). Widgets of your own that are
+not built from Flutter's text fields, chips, checkboxes or buttons need an adapter
+(see Adapters below). For example, Leadrat's custom picker bottom sheet has one.
+
+### 4. Add the skill and write drafts
+
+The copilot only knows the tasks you describe. The **voice-drafts** skill writes those
+descriptions for you, using [Claude Code](https://claude.com/claude-code), by reading
+your pages' code.
+
+1. Copy `.claude/skills/voice-drafts/` from this repo into your app repo, at the same
+   path.
+2. In your app repo, start Claude Code and ask: *"write voice drafts for orders"*. It
+   lists the module's tasks, asks which to draft, and writes
+   `voice-drafts/orders/<task>.md`: a short guide plus a `voice-task` JSON block (the
+   steps, the fields and how to say it). It never changes your app's code.
+3. Each draft is checked with the backend's checker, which the skill runs for you:
+
+   ```bash
+   ../muso-copilot-server/.venv/bin/python -m muso_server.knowledge.drafts voice-drafts/orders
+   ```
+
+The skill expects the backend next to the app (`../muso-copilot-server`), as in the
+layout above. Its rules for naming what is on screen are in
+`references/naming-rules.md`; the package follows the same rules, so a draft and the
+screen agree.
+
+Optionally add a `voice-drafts/_app.md` with notes about your app as a whole (terms,
+what the main pages are for). The backend reads it with the drafts.
+
+### 5. Run the backend
+
+The backend asks Claude what to do with each request and runs the live call's voice.
+Set it up once:
+
+```bash
+cd ../muso-copilot-server
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e '.[dev]'
+cp .env.example .env
+.venv/bin/python -m muso_server.speech.voice_agent download-files   # once
+```
+
+Fill in `.env`:
+
+| Setting | What |
+|---|---|
+| `ANTHROPIC_API_KEY` | Claude key |
+| `COPILOT_ACCESS_TOKEN` | any long random string; the app is built with the same value |
+| `COPILOT_DRAFTS` | path to your app's `voice-drafts/` folder |
+| `CARTESIA_API_KEY`, `CARTESIA_VOICE` | speech key and voice id, for live calls |
+| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | the LiveKit server live calls run through |
+
+For LiveKit, use a LiveKit Cloud project, or, during development, a local server on
+your computer:
+
+```bash
+LIVEKIT_KEYS="<LIVEKIT_API_KEY>: <LIVEKIT_API_SECRET>" \
+  livekit-server --dev --bind 0.0.0.0 --node-ip <your computer's IP>
+# and in .env: LIVEKIT_URL=ws://<your computer's IP>:7880
+```
+
+Start the backend and the live-call voice, each in its own terminal:
+
+```bash
+.venv/bin/python -m muso_server                          # the backend, port 8790
+.venv/bin/python -m muso_server.speech.voice_agent start # the live call's voice
+```
+
+Check it with `curl http://<your computer's IP>:8790/health`. It should report the
+number of drafts it loaded. Without the LiveKit and Cartesia settings, the copilot still
+works by chat and with the phone's own speech engines; live calls need them.
+
+### 6. Build the app against the backend
+
+```bash
+flutter run --release \
+  --dart-define=VOICE_SERVER_URL=http://<your computer's IP>:8790 \
+  --dart-define=VOICE_SERVER_TOKEN=<COPILOT_ACCESS_TOKEN>
+```
+
+The phone and the computer must be on the same Wi-Fi. When your computer's IP changes
+(a new network), update `LIVEKIT_URL` and the LiveKit server's `--node-ip`, restart all
+three, and rebuild the app with the new address. A backend deployed with a fixed HTTPS
+address avoids this.
+
+### 7. Use it
+
+- **Tap** the launcher (bottom right) to open the panel. Type, or tap the mic for a
+  live call that keeps listening until you stop it or stay quiet for 30 seconds.
+- **Hold** the launcher to talk, and let go to send. The reply is spoken once. Holding
+  also cuts off a reply that is playing.
+- Say what you want in your own words: *"add an order for Rahul, two boxes"*. The
+  copilot fills the page, asks for anything required that is missing, and asks before
+  it saves.
+
 ## Setup
+
+Every option `MusoCopilot.init` takes:
 
 ```dart
 final navigatorKey = GlobalKey<NavigatorState>();
