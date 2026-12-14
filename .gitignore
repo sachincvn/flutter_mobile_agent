@@ -1,0 +1,4 @@
+build/
+.dart_tool/
+# A package, not an app: the app's own pubspec.lock pins versions.
+pubspec.lock
